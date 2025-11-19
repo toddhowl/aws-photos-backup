@@ -1,0 +1,6 @@
+# Example config pointing to a macOS Photos Library originals folder
+s3_bucket: your-s3-bucket-name
+region: us-east-1
+photos_library_path: /Users/you/Pictures/Photos Library.photoslibrary/originals
+storage_class: STANDARD
+max_concurrent_uploads: 4

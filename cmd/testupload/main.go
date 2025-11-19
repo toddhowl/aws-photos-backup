@@ -2,30 +2,50 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
-	"os"
 	"strings"
-	"sync"
-	"time"
 
 	"aws-photos-backup/internal/photosbackup"
+
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 func main() {
+	useMock := flag.Bool("mock-s3", false, "Use mock S3 client (no real uploads)")
+	flag.Parse()
+
 	cfg, err := photosbackup.LoadConfig("config.yaml")
 	if err != nil {
 		log.Fatalf("Failed to load config: %v", err)
 	}
-	ctx := context.Background()
-	lastUpload := photosbackup.GetLastUploadTime(cfg.LastUploadFile)
-	newFiles, excluded := photosbackup.FindNewPhotos(cfg.PhotosLibrary, lastUpload, cfg.AllowedExtensions)
-	if len(newFiles) == 0 {
-		fmt.Println("No new photos or videos to upload.")
+
+	var s3Client photosbackup.S3API
+	if *useMock {
+		var err error
+		s3Client, err = photosbackup.NewS3Client(true, nil)
+		if err != nil {
+			log.Fatalf("failed to create mock s3 client: %v", err)
+		}
+		fmt.Println("[INFO] Using mock S3 client. No real uploads will occur.")
+	} else {
+		awsCfg, err := config.LoadDefaultConfig(context.Background(), config.WithRegion(cfg.Region))
+		if err != nil {
+			log.Fatalf("failed to load AWS config: %v", err)
+		}
+		awsClient := s3.NewFromConfig(awsCfg)
+		s3Client, err = photosbackup.NewS3Client(false, awsClient)
+		if err != nil {
+			log.Fatalf("failed to create s3 client: %v", err)
+		}
 	}
 
-	// Print summary of excluded file types
+	ctx := context.Background()
+	lastUpload := photosbackup.GetLastUploadTime(cfg.LastUploadFile)
+	newPhotos, excluded := photosbackup.FindNewPhotos(cfg.PhotosLibrary, lastUpload, cfg.AllowedExtensions)
+
 	if len(excluded) > 0 {
 		fmt.Println("Excluded file summary:")
 		for ext, count := range excluded {
@@ -33,152 +53,38 @@ func main() {
 		}
 	}
 
-	if len(newFiles) == 0 {
+	if len(newPhotos) == 0 {
+		fmt.Println("No new photos to upload.")
 		return
 	}
 
-	limit := cfg.TestModeLimit
-	if limit > 0 && len(newFiles) > limit {
-		newFiles = newFiles[:limit]
+	// Apply test mode limit
+	if cfg.TestModeLimit > 0 && len(newPhotos) > cfg.TestModeLimit {
+		newPhotos = newPhotos[:cfg.TestModeLimit]
+		fmt.Printf("Test mode: Limited to %d files\n", cfg.TestModeLimit)
 	}
 
-	// Collect metadata for all new files and log EXIF info (for photos)
-	var allMeta []photosbackup.PhotoMeta
-	for _, path := range newFiles {
-		meta, err := photosbackup.GetPhotoMetaLogged(path)
-		if err == nil {
-			allMeta = append(allMeta, meta)
-		}
-	}
-	// Save metadata to JSON file
-	metaFile, err := os.Create("photo_metadata.json")
+	metaFilePath := "photo_metadata.json"
+	metaKey := "test/photo_metadata.json"
+	err = photosbackup.ProcessAndUploadMetadata(ctx, cfg, s3Client, newPhotos, metaFilePath, metaKey)
 	if err != nil {
-		log.Printf("[ERROR] Could not create photo_metadata.json: %v", err)
-	} else {
-		enc := json.NewEncoder(metaFile)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(allMeta); err != nil {
-			log.Printf("[ERROR] Could not write photo_metadata.json: %v", err)
-		}
-		metaFile.Close()
-		// Upload photo_metadata.json to S3
-		metaKey := "photo_metadata.json"
-		if err := photosbackup.UploadToS3(ctx, cfg.S3Bucket, metaKey, "photo_metadata.json", cfg.Region, cfg.StorageClass); err != nil {
-			log.Printf("[ERROR] Failed to upload photo_metadata.json: %v", err)
-		} else {
-			fmt.Println("[DONE] Uploaded photo_metadata.json to S3")
-		}
+		log.Fatalf("Failed to process metadata: %v", err)
 	}
+	fmt.Println("[DONE] Uploaded photo_metadata.json to S3")
 
-	filesByYearMonth := photosbackup.GroupPhotosByYearMonth(newFiles)
-
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	failedZips, failedUploads := 0, 0
-
-	// Advanced progress bar setup
 	barWidth := 40
-	totalFiles := 0
-	for _, files := range filesByYearMonth {
-		totalFiles += len(files)
-	}
-	fileProgress := 0
-	progressMu := sync.Mutex{}
-	updateBar := func(label string) {
-		percent := float64(fileProgress) / float64(totalFiles)
-		filled := int(percent * float64(barWidth))
-		bar := strings.Repeat("\033[42m \033[0m", filled) + strings.Repeat(" ", barWidth-filled)
-		fmt.Printf("\r%s [%s] %3d%% (%d/%d)", label, bar, int(percent*100), fileProgress, totalFiles)
-		if fileProgress == totalFiles {
+	progressBar := func(label string, percent float64, count, total int) {
+		filled := int(percent / 100 * float64(barWidth))
+		bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
+		fmt.Printf("\r%s [%s] %3d%% (%d/%d)", label, bar, int(percent), count, total)
+		if count == total {
 			fmt.Println()
 		}
 	}
 
-	// Load upload state for resume support (test mode)
-	statePath := "upload_state_test.json"
-	uploadState, _ := photosbackup.LoadUploadState(statePath)
-	if uploadState == nil {
-		uploadState = &photosbackup.UploadState{CompletedMonths: make(map[string]string)}
+	failedZips, failedUploads, err := photosbackup.ProcessAndUploadPhotos(ctx, cfg, s3Client, newPhotos, "upload_state_test.json", progressBar)
+	if err != nil {
+		log.Fatalf("Failed to process photos: %v", err)
 	}
-
-	for ym, files := range filesByYearMonth {
-		// Skip months already uploaded (resume support)
-		if _, done := uploadState.CompletedMonths[ym]; done {
-			continue
-		}
-		wg.Add(1)
-		go func(ym string, files []string) {
-			defer wg.Done()
-			// Add timestamp to zip file name to avoid overwriting previous test zips
-			timestamp := time.Now().Format("20060102T150405")
-			zipName := fmt.Sprintf("test-%s_%s.zip", ym, timestamp)
-			label := zipName // label for progress bar
-			fmt.Printf("\n[START] Zipping %d files for %s\n", len(files), zipName)
-			// Zip the files for this group
-			if err := photosbackup.ZipFiles(zipName, files); err != nil {
-				log.Printf("[ERROR] Failed to zip %s: %v", zipName, err)
-				mu.Lock()
-				failedZips++
-				mu.Unlock()
-				return
-			}
-			fmt.Printf("[DONE] Zipped %s\n", zipName)
-			year := strings.Split(ym, "-")[0]
-			s3Key := fmt.Sprintf("test/%s/%s", year, zipName)
-			// Update progress bar for each file
-			for i, file := range files {
-				progressMu.Lock()
-				fileProgress++
-				updateBar(label + fmt.Sprintf(" file %d/%d: %s", i+1, len(files), file))
-				progressMu.Unlock()
-			}
-			fmt.Printf("[START] Uploading %s to S3 as %s\n", zipName, s3Key)
-			// Retry logic for S3 upload
-			var uploadErr error
-			for attempt := 1; attempt <= 3; attempt++ {
-				uploadErr = photosbackup.UploadToS3(ctx, cfg.S3Bucket, s3Key, zipName, cfg.Region, cfg.StorageClass)
-				if uploadErr == nil {
-					break
-				}
-				log.Printf("[WARN] Upload attempt %d for %s failed: %v", attempt, zipName, uploadErr)
-				time.Sleep(time.Second * time.Duration(attempt))
-			}
-			if uploadErr != nil {
-				log.Printf("[ERROR] Failed to upload %s after 3 attempts: %v", zipName, uploadErr)
-				mu.Lock()
-				failedUploads++
-				mu.Unlock()
-				return
-			}
-			// Checksum verification after upload, skip if storage class is GLACIER or DEEP_ARCHIVE
-			storageClass := strings.ToUpper(cfg.StorageClass)
-			if storageClass == "GLACIER" || storageClass == "DEEP_ARCHIVE" {
-				log.Printf("[INFO] Skipping checksum verification for %s due to storage class %s", zipName, storageClass)
-			} else {
-				localSum, err := photosbackup.FileSHA256(zipName)
-				if err != nil {
-					log.Printf("[ERROR] Could not compute checksum for %s: %v", zipName, err)
-				} else {
-					remoteSum, err := photosbackup.S3SHA256(ctx, cfg, s3Key)
-					if err != nil {
-						log.Printf("[ERROR] Could not verify checksum for %s: %v", zipName, err)
-					} else if localSum != remoteSum {
-						log.Printf("[ERROR] Checksum mismatch for %s: local %s, remote %s", zipName, localSum, remoteSum)
-					} else {
-						fmt.Printf("[OK] Checksum verified for %s\n", zipName)
-					}
-				}
-			}
-			// Mark this month as completed in upload state
-			uploadState.CompletedMonths[ym] = zipName
-			photosbackup.SaveUploadState(statePath, uploadState)
-			fmt.Printf("[DONE] Uploaded %s to S3\n", zipName)
-			progressMu.Lock()
-			updateBar(label + " uploaded!")
-			progressMu.Unlock()
-			os.Remove(zipName)
-		}(ym, files)
-	}
-	wg.Wait()
-	fmt.Printf("Test upload complete. Failed zips: %d, failed uploads: %d\n", failedZips, failedUploads)
+	fmt.Printf("\nTest upload complete. Failed zips: %d, failed uploads: %d\n", failedZips, failedUploads)
 }

@@ -1,0 +1,6 @@
+# Example config pointing to a simple folder containing photos and videos
+s3_bucket: your-s3-bucket-name
+region: us-east-1
+photos_library_path: /path/to/your/media/folder
+storage_class: STANDARD
+max_concurrent_uploads: 4

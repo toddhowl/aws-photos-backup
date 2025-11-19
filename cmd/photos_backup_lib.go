@@ -20,7 +20,6 @@ import (
 type Config struct {
 	S3Bucket       string `yaml:"s3_bucket"`
 	PhotosLibrary  string `yaml:"photos_library_path"`
-	ZipFileName    string `yaml:"zip_file_name"`
 	LastUploadFile string `yaml:"last_upload_file"`
 }
 

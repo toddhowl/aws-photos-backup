@@ -1,227 +1,135 @@
 # AWS Photos & Videos Backup Utility
 
-This Go utility scans your macOS Photos library for new photos and videos, organizes them by year and month, zips each month's new files, and uploads the archives to an AWS S3 bucket. It is designed for regular (e.g., weekly) use, uploading only new files since the last backup. It supports full and test modes, resume, concurrency, and checksum verification.
+Small Go CLI that zips photos and videos grouped by EXIF year-month and uploads monthly archives to S3. Includes a mock S3 mode for safe local testing and CI.
 
----
+## Summary
+
+- Scans a macOS Photos library (or a configured folder) for new photos/videos since the last run.
+- Groups media by year-month (YYYY-MM), zips each month's new files, and uploads the zip to an S3 bucket.
+- Supports resume, test mode, and concurrent uploads. (Checksum helpers exist but verification is not currently performed in the main upload flow.)
+- Safe local testing via `--mock-s3` (no real AWS calls).
 
 ## Features
 
-- **Scans for new photos and videos** since the last upload, using EXIF date or file modification time
-- **Configurable file types**: set in `allowed_extensions` in `config.yaml` (default includes most common photo/video formats)
-- **Skips non-media files** and reports a summary of excluded file types after each run
-- **Groups new files by year and month**
-- **Zips each month's new files** into a separate archive with a unique timestamp (e.g., `2025-06_20250701T153000.zip`)
-- **Uploads each zip file to S3** in a year-based folder (e.g., `2025/2025-06_20250701T153000.zip`)
-- **Configurable S3 storage class**: STANDARD, GLACIER, DEEP_ARCHIVE, etc.
-- **Remembers the last upload time** to avoid duplicate uploads
-- **Extracts EXIF metadata** (date, camera, GPS) for each photo (where available)
-- **Handles duplicate files** (same EXIF date/name) gracefully
-- **Reads all configuration from a YAML file**
-- **Test mode**: Uploads only a configurable number of files for testing (see `test_mode_limit`)
-- **Concurrent zipping and uploading** for faster performance (configurable with `max_concurrent_uploads`)
-- **Configurable S3 key structure and log level**
-- **Resume support**: If interrupted, resumes from the last successful month using `upload_state.json` (or `upload_state_test.json` in test mode)
-- **Checksum verification**: Each uploaded zip is verified with a SHA256 checksum against the S3 object
-- **Retry logic**: Failed uploads are retried up to 3 times before being marked as failed
-- **Progress bar**: Shows upload progress in the terminal
+- Find new media by EXIF date (fallback: file modification time).
+- Configurable allowed file extensions in `config.yaml`.
+- Skip non-media files and report a summary.
+- One zip per year-month; zip names include a timestamp to avoid collisions.
+- Configurable S3 key format and storage class (STANDARD, GLACIER, DEEP_ARCHIVE, ...).
+- Tracks uploaded months in `upload_state.json` (or `upload_state_test.json` in test mode) for safe resumption.
+- SHA256 checksum helpers are available in the codebase, but the main upload flow does not currently perform automatic checksum verification. When verification is implemented it should be skipped for archive storage classes (GLACIER/DEEP_ARCHIVE).
+- Retries failed uploads up to 3 times.
+- Concurrent uploading (configurable `max_concurrent_uploads`); zipping is currently performed sequentially before uploads.
 
----
+## Quickstart
 
-## How It Works
+1. Copy the sample config and edit it:
 
-1. **Finds all new media files** (by EXIF date or mod time) since the last successful upload
-2. **Groups new files by year and month**, zips, and uploads to S3
-3. **Each zip file is named** with the year, month, and a timestamp to avoid overwriting previous backups
-4. **The last upload time is updated** only after all uploads complete successfully
-5. **Tracks completed months** in `upload_state.json` (or `upload_state_test.json` for test mode) and skips them on future runs, allowing safe resumption after interruption
-6. **Each upload is verified** by comparing the SHA256 checksum of the local zip and the S3 object
-7. **If an upload fails**, it is retried up to 3 times before being marked as failed
-8. **Test mode** uses the same logic, but uploads to a test folder and can be limited by `test_mode_limit`
-9. **EXIF metadata** for all new files is saved to `photo_metadata.json` and uploaded to S3
+	```sh
+	cp config.sample.yaml config.yaml
+	# edit config.yaml to set your S3 bucket, region, and local paths
+	```
 
----
+1. Install dependencies (from the repo root):
 
-## Project Structure
+	```sh
+	go mod tidy
+	```
 
-- `cmd/photos_backup.go`: Main Go program for full backup (concurrent, timestamped zips, resume, checksum)
-- `cmd/testupload/main.go`: Test script to upload only a sample of files (configurable, timestamped zips, resume, checksum)
-- `internal/photosbackup/photosbackup.go`: Shared library for backup logic (scanning, grouping, zipping, S3 upload, EXIF, checksums)
-- `internal/photosbackup/upload_state.go`: Upload state tracking (resume support)
-- `internal/photosbackup/photosbackup_test.go`: Unit tests for core logic
-- `config.yaml`: Configuration file for S3 bucket, library path, etc.
-- `go.mod`, `go.sum`: Go module and dependency files
-- `last_upload.txt`: Stores the timestamp of the last successful upload (auto-created)
-- `photo_metadata.json`: Metadata for all new files (auto-created)
-- `upload_state.json` / `upload_state_test.json`: Tracks completed months for resume support
+1. Run a safe local test (mock S3):
 
----
+	```sh
+	go run ./cmd/photos_backup.go --mock-s3 --config=config.yaml
+	```
 
-## Prerequisites
+1. Run a real backup:
 
-- Go 1.22 or later
-- AWS account and S3 bucket
-- AWS credentials configured (via `~/.aws/credentials`, environment variables, or IAM role)
+	```sh
+	go run ./cmd/photos_backup.go --config=config.yaml
+	```
 
----
+Notes:
+- For CI or local development, prefer `--mock-s3` to avoid touching your real S3 bucket.
+- Do not store AWS credentials in `config.yaml`. Use environment variables or `~/.aws/credentials`.
 
-> **Security Note:**
-> **Never put AWS credentials (access key, secret key, etc.) in `config.yaml`.**
-> Use environment variables or your `~/.aws/credentials` file for authentication. See [AWS documentation](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-files.html) for details.
+## Files
 
-## Configuration
+- `cmd/photos_backup.go` — main CLI
+- `cmd/testupload/main.go` — test uploader CLI (mock/test harness)
+- `internal/photosbackup/` — core library and unit tests
+- `config.sample.yaml` — example configuration
 
-Copy `config.sample.yaml` to `config.yaml` in the project root, then edit as needed. Example:
 
-```yaml
-# Sample configuration for AWS Photos Backup Utility
-s3_bucket: your-s3-bucket-name
-photos_library_path: /path/to/your/Photos Library.photoslibrary/originals
-zip_file_name: photos_backup.zip
-last_upload_file: last_upload.txt
-s3_key_format: "{year}/{zip}"
-log_level: "info"
-region: us-east-1
-test_mode_limit: 25
-storage_class: STANDARD  # Options: STANDARD, GLACIER, DEEP_ARCHIVE, etc.
-allowed_extensions:
-  - .jpg
-  - .jpeg
-  - .png
-  - .heic
-  - .tiff
-  - .crw
-  - .dng
-  - .mov
-  - .mp4
-  - .avi
-  - .m4v
-  - .hevc
-  - .3gp
-  - .3g2
-max_concurrent_uploads: 8  # Maximum number of concurrent zip/upload operations
-```
+## Dev tools & examples
 
-**Key settings:**
+- `scripts/check_env.sh` — quick environment checker. Defaults to `config.yaml` but accepts a config path as an argument; it will print the config file it is using and warn if you pass an `examples/*` file (those contain placeholder paths). The script prefers a small Go helper for robust YAML parsing but falls back to a grep-based parse if needed.
+- `scripts/parse_config.go` — small Go helper that extracts `photos_library_path` from a YAML config (uses `gopkg.in/yaml.v3`). The `check_env.sh` script will build and run this helper when available.
+- `examples/macos_photos_config.yaml` — macOS Photos Library example (placeholder path).
+- `examples/simple_folder_config.yaml` — simple folder-based example (placeholder path).
 
-- `s3_bucket`: Your S3 bucket name
-- `photos_library_path`: Path to your Photos library originals
-- `last_upload_file`: File to track last upload time
-- `s3_key_format`: S3 key structure (default `{year}/{zip}`)
-- `log_level`: Logging level (future use)
-- `test_mode_limit`: Number of files to process in test mode (for test script)
-- `storage_class`: S3 storage class for uploaded zips. Use `STANDARD` for regular S3, `GLACIER` or `DEEP_ARCHIVE` for archival storage.
-- `allowed_extensions`: List of file extensions to include in backup. You can add or remove types as needed.
-- `max_concurrent_uploads`: Maximum number of concurrent zip/upload operations (default: 8)
+## Examples
 
----
 
-## Usage
-
-### 1. Install dependencies
+Run the small Go parse helper directly to print `photos_library_path` from a config:
 
 ```sh
-go mod tidy
+# prints the value or nothing if missing
+go run ./scripts/parse_config.go config.yaml
 ```
 
-### 2. Run the full backup (concurrent, resumable)
 
-This will scan for all new photos and videos, group by year/month, zip, and upload to S3 concurrently:
+## Example minimal config
+
+Below is a minimal `config.yaml` snippet showing the primary fields the CLI needs to run. Copy any other fields you need from `config.sample.yaml`.
+
+```yaml
+s3_bucket: your-s3-bucket-name
+region: us-east-1
+photos_library_path: /path/to/your/Photos Library.photoslibrary/originals
+# Optional but recommended
+storage_class: STANDARD
+max_concurrent_uploads: 4
+```
+
+Ensure the `photos_library_path` points to the folder containing your original photos/videos (or to the Photos library originals path on macOS).
+
+## Troubleshooting
+
+- "No credentials found" or "access denied": make sure AWS credentials are set in environment variables or `~/.aws/credentials`. Do not put credentials in `config.yaml`.
+- "No files found": confirm `photos_library_path` is correct and `allowed_extensions` include your file types. Run in verbose mode by setting `log_level: debug`.
+- Uploads failing intermittently: enable `--mock-s3` for safe local testing, then try a small `test_mode_limit` in `config.yaml` to verify logic.
+- Checksum mismatch errors: the repository contains checksum helper functions, but the main upload flow does not currently verify uploads via checksum. Uploads are retried up to 3 times on failure.
+
+To run in mock mode (does not touch real AWS):
+
+```sh
+go run ./cmd/photos_backup.go --mock-s3 --config=config.yaml
+```
+
+## How it works (brief)
+
+1. Finds media files newer than the last successful upload time.
+2. Groups files by EXIF-derived year-month (fallback to file mod time).
+3. Zips each group into `{year-month}_{timestamp}.zip`.
+4. Uploads each zip to S3 using the configured key format.
+5. Uploads each zip to S3 using the configured key format and updates `upload_state.json` on success. (Checksum verification is not currently performed by the main flow.)
+
+## Development & Tests
+
+- Build and run locally:
 
 ```sh
 go run ./cmd/photos_backup.go
 ```
 
-### 3. Run a test upload (configurable number of files, resumable)
-
-This will only upload a sample of new photos/videos for testing, using a `test/` prefix in S3. The number of files is set by `test_mode_limit` in your config:
+- Run unit tests:
 
 ```sh
-go run ./cmd/testupload/main.go
+go test ./... -v
 ```
 
-### 4. Using VS Code Tasks
-
-You can also run the full backup from the VS Code Command Palette:
-
-- **Run Full Backup**: runs the main backup script
-
-Open the Command Palette (`Cmd+Shift+P`), search for "Run Task", and select the task you want.
-
----
-
-## Output Files
-
-- `photo_metadata.json`: Metadata for all new files, uploaded to S3
-- `last_upload.txt`: Tracks last successful upload time
-- `upload_state.json` / `upload_state_test.json`: Tracks completed months for resume support
-- Zipped archives: One per year/month, named with timestamp, deleted locally after upload
-
----
-
-## Automating Weekly Backups
-
-You can automate the utility to run weekly using `cron` or macOS `launchd`.
-
-### Using cron
-
-1. Open your crontab:
-   ```sh
-   crontab -e
-   ```
-2. Add a line to run the backup every Sunday at 2am:
-   ```sh
-   0 2 * * 0 cd /Users/todd/Documents/Git/aws-photos-backup && /usr/local/go/bin/go run ./cmd/photos_backup.go
-   ```
-   - Adjust the path to `go` if needed (`which go` to find it).
-
-### Using launchd (macOS)
-
-For more reliability on macOS, consider using a `launchd` plist. See [Apple's launchd documentation](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html).
-
----
-
-## Notes
-
-- The utility creates a `last_upload.txt` file in the project directory to track uploads
-- AWS credentials must be available in your environment
-- The utility only uploads new or modified files since the last run
-- Zip files are deleted locally after upload
-- S3 key structure, log level, and concurrency are configurable in `config.yaml`
-- **Non-media files are skipped and a warning is logged**
-- **EXIF metadata (date, camera, GPS) is extracted and stored in `photo_metadata.json`**
-- **Duplicate files (same EXIF date/name) are detected and handled gracefully**
-- **To reset or start the backup process over, you can safely delete the `upload_state.json` file. The next run will treat all months as not yet uploaded and re-upload everything as needed.**
-- It is also recommended to delete `photo_metadata.json` when starting over, so a fresh metadata file is generated for the new backup set.
-
----
-
-## Troubleshooting
-
-- **No files are uploaded:**
-  - Check that your `allowed_extensions` in `config.yaml` matches your actual file types
-  - Ensure the `photos_library_path` is correct and accessible
-  - Make sure `last_upload.txt` is not set to a future date
-- **AWS upload errors:**
-  - Verify your AWS credentials and permissions
-  - Check your S3 bucket name and region in `config.yaml`
-  - Ensure your network connection is stable
-- **Permission denied errors:**
-  - Run the tool with sufficient permissions to read your Photos library and write to the project directory
-- **EXIF errors or missing dates:**
-  - Some files may lack EXIF data; the tool will fall back to file modification time
-- **Slow uploads or high resource usage:**
-  - For large libraries, consider increasing available system resources or lowering `max_concurrent_uploads`
-
----
-
-## Concurrency
-
-By default, the tool launches up to `max_concurrent_uploads` goroutines for zipping and uploading. If you have many months with new files, this controls resource usage. Adjust `max_concurrent_uploads` in `config.yaml` as needed.
-
----
+- Use the `--mock-s3` flag when running tests or CI to avoid live AWS calls.
 
 ## License
 
 MIT
-
-

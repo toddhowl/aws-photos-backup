@@ -1,15 +1,23 @@
 # Sample configuration for AWS Photos Backup Utility
 # Copy this file to config.yaml and edit as needed
 
+# Minimal required fields example:
+# s3_bucket: your-s3-bucket-name
+# region: us-east-1
+# photos_library_path: /path/to/your/Photos Library.photoslibrary/originals
+# Optional:
+# storage_class: STANDARD
+# max_concurrent_uploads: 4
+
 s3_bucket: your-s3-bucket-name
 photos_library_path: /path/to/your/Photos Library.photoslibrary/originals
-zip_file_name: photos_backup.zip
 last_upload_file: last_upload.txt
 s3_key_format: "{year}/{zip}"
 log_level: "info"
 region: us-east-1
 test_mode_limit: 25
 storage_class: STANDARD  # Options: STANDARD, GLACIER, DEEP_ARCHIVE, etc.
+zip_buffer_size_mb: 4   # Buffer size for zip operations in MB (default: 4)
 allowed_extensions:
   - .jpg
   - .jpeg
